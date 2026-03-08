@@ -1,0 +1,166 @@
+{
+  "version": "1.0.0",
+  "description": "Codex decision-engine tool definitions",
+  "tools": [
+    {
+      "name": "fetch_macro_fx_context",
+      "description": "Fetch macroeconomic and FX context for a query",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string" },
+          "region": { "type": "string" },
+          "horizon": { "type": "string", "enum": ["short", "medium", "long"] }
+        },
+        "required": ["query"]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "indicators": { "type": "array", "items": { "type": "string" } },
+          "regime": { "type": "string" },
+          "confidence": { "type": "number" }
+        },
+        "required": ["indicators", "regime", "confidence"]
+      }
+    },
+    {
+      "name": "fetch_market_materials_context",
+      "description": "Fetch equity market and materials/commodities context",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string" },
+          "assets": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["query"]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "signals": { "type": "array", "items": { "type": "string" } },
+          "net_bias": { "type": "string", "enum": ["positive", "negative", "neutral"] },
+          "confidence": { "type": "number" }
+        },
+        "required": ["signals", "net_bias", "confidence"]
+      }
+    },
+    {
+      "name": "fetch_event_risk_context",
+      "description": "Fetch geopolitical, political, science/tech and other event risks",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string" },
+          "lookback_days": { "type": "integer", "minimum": 1, "maximum": 365 }
+        },
+        "required": ["query"]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "events": { "type": "array", "items": { "type": "string" } },
+          "risk_channels": { "type": "array", "items": { "type": "string" } },
+          "confidence": { "type": "number" }
+        },
+        "required": ["events", "risk_channels", "confidence"]
+      }
+    },
+    {
+      "name": "score_decision_factors",
+      "description": "Convert collected evidence into normalized factor signals",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "evidence": { "type": "array", "items": { "type": "string" } },
+          "horizon": { "type": "string", "enum": ["short", "medium", "long"] }
+        },
+        "required": ["evidence"]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "scores": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "domain": { "type": "string" },
+                "score": { "type": "number" },
+                "direction": { "type": "string", "enum": ["positive", "negative", "neutral"] }
+              },
+              "required": ["domain", "score", "direction"]
+            }
+          }
+        },
+        "required": ["scores"]
+      }
+    },
+    {
+      "name": "run_risk_policy_gate",
+      "description": "Validate candidate decision against deterministic policy limits",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "candidate_decision": { "type": "string", "enum": ["buy", "sell", "hold", "abstain"] },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+          "policy_profile": { "type": "string" }
+        },
+        "required": ["candidate_decision", "confidence", "policy_profile"]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "approved": { "type": "boolean" },
+          "violations": { "type": "array", "items": { "type": "string" } },
+          "required_action": { "type": "string", "enum": ["none", "reduce", "abstain", "human_review"] }
+        },
+        "required": ["approved", "violations", "required_action"]
+      }
+    },
+    {
+      "name": "evaluate_evidence_quality",
+      "description": "Score freshness, coverage, and source reliability before synthesis",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "fetched_at": { "type": "string" },
+          "source_timestamps": { "type": "array", "items": { "type": "string" } },
+          "coverage_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+          "error_count": { "type": "integer", "minimum": 0 }
+        },
+        "required": ["fetched_at", "coverage_ratio", "error_count"]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "quality_score": { "type": "number", "minimum": 0, "maximum": 1 },
+          "freshness_status": { "type": "string", "enum": ["fresh", "stale", "mixed"] },
+          "warnings": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["quality_score", "freshness_status", "warnings"]
+      }
+    },
+    {
+      "name": "format_user_recommendation",
+      "description": "Render a concise user-facing decision summary",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "recommendation": { "type": "string" },
+          "confidence": { "type": "number" },
+          "drivers": { "type": "array", "items": { "type": "string" } },
+          "risks": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["recommendation", "confidence", "drivers", "risks"]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "message": { "type": "string" }
+        },
+        "required": ["message"]
+      }
+    }
+  ]
+}
