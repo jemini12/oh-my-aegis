@@ -11,6 +11,8 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import json
+import os
+import ssl
 import sys
 import urllib.parse
 import urllib.request
@@ -25,13 +27,32 @@ DEFAULT_TIMEOUT_SECONDS = 12
 DEFAULT_RETRIES = 2
 JsonDict = dict[str, Any]
 
+try:
+    import certifi
+except Exception:
+    certifi = None
 
-def _http_get(url: str, timeout_seconds: int, retries: int) -> bytes:
+
+def _build_ssl_context(ca_bundle: str | None) -> ssl.SSLContext:
+    if ca_bundle:
+        return ssl.create_default_context(cafile=ca_bundle)
+
+    env_bundle = os.getenv("SSL_CERT_FILE", "").strip()
+    if env_bundle:
+        return ssl.create_default_context(cafile=env_bundle)
+
+    if certifi is not None:
+        return ssl.create_default_context(cafile=certifi.where())
+
+    return ssl.create_default_context()
+
+
+def _http_get(url: str, timeout_seconds: int, retries: int, ssl_context: ssl.SSLContext) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     last_error: Exception | None = None
     for attempt in range(max(retries, 0) + 1):
         try:
-            with urllib.request.urlopen(req, timeout=timeout_seconds) as response:
+            with urllib.request.urlopen(req, timeout=timeout_seconds, context=ssl_context) as response:
                 return response.read()
         except Exception as exc:
             last_error = exc
@@ -78,34 +99,89 @@ def _age_minutes(now_utc: dt.datetime, timestamp: str | None) -> float | None:
     return max(0.0, (now_utc - parsed).total_seconds() / 60.0)
 
 
-def fetch_quotes(symbols: list[str], timeout_seconds: int, retries: int) -> tuple[list[JsonDict], list[str]]:
-    quotes: list[JsonDict] = []
+def _fetch_quote_from_chart(symbol: str, timeout_seconds: int, retries: int, ssl_context: ssl.SSLContext) -> JsonDict:
+    safe_symbol = urllib.parse.quote(symbol, safe="")
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{safe_symbol}?interval=1d&range=1d"
+    payload = json.loads(_http_get(url, timeout_seconds=timeout_seconds, retries=retries, ssl_context=ssl_context))
+    result = payload.get("chart", {}).get("result", [])
+    if not result:
+        raise RuntimeError(f"Chart response missing result for {symbol}")
+
+    meta = result[0].get("meta", {})
+    market_time = meta.get("regularMarketTime")
+    return {
+        "symbol": meta.get("symbol") or symbol,
+        "shortName": meta.get("shortName") or meta.get("longName") or meta.get("instrumentType") or symbol,
+        "price": meta.get("regularMarketPrice"),
+        "change": meta.get("regularMarketPrice") - meta.get("chartPreviousClose")
+        if isinstance(meta.get("regularMarketPrice"), (int, float))
+        and isinstance(meta.get("chartPreviousClose"), (int, float))
+        else None,
+        "percent_change": ((meta.get("regularMarketPrice") - meta.get("chartPreviousClose")) / meta.get("chartPreviousClose") * 100.0)
+        if isinstance(meta.get("regularMarketPrice"), (int, float))
+        and isinstance(meta.get("chartPreviousClose"), (int, float))
+        and meta.get("chartPreviousClose") not in (0, 0.0)
+        else None,
+        "currency": meta.get("currency"),
+        "source": "Yahoo Finance",
+        "timestamp": _to_iso(market_time) if isinstance(market_time, int) else None,
+    }
+
+
+def fetch_quotes(symbols: list[str], timeout_seconds: int, retries: int, ssl_context: ssl.SSLContext) -> tuple[list[JsonDict], list[str]]:
+    quotes_by_symbol: dict[str, JsonDict] = {}
     errors: list[str] = []
     if not symbols:
-        return quotes, errors
+        return [], errors
 
     url = "https://query1.finance.yahoo.com/v7/finance/quote?" + urllib.parse.urlencode({"symbols": ",".join(symbols)})
+    primary_error: Exception | None = None
     try:
-        payload = json.loads(_http_get(url, timeout_seconds=timeout_seconds, retries=retries))
+        payload = json.loads(_http_get(url, timeout_seconds=timeout_seconds, retries=retries, ssl_context=ssl_context))
         for quote in payload.get("quoteResponse", {}).get("result", []):
-            quotes.append(
-                {
-                    "symbol": quote.get("symbol"),
-                    "shortName": quote.get("shortName"),
-                    "price": quote.get("regularMarketPrice"),
-                    "change": quote.get("regularMarketChange"),
-                    "percent_change": quote.get("regularMarketChangePercent"),
-                    "currency": quote.get("currency"),
-                    "source": "Yahoo Finance",
-                    "timestamp": _to_iso(quote.get("regularMarketTime")),
-                }
-            )
+            symbol = quote.get("symbol")
+            if not symbol:
+                continue
+            quotes_by_symbol[str(symbol)] = {
+                "symbol": symbol,
+                "shortName": quote.get("shortName"),
+                "price": quote.get("regularMarketPrice"),
+                "change": quote.get("regularMarketChange"),
+                "percent_change": quote.get("regularMarketChangePercent"),
+                "currency": quote.get("currency"),
+                "source": "Yahoo Finance",
+                "timestamp": _to_iso(quote.get("regularMarketTime")),
+            }
     except Exception as exc:
-        errors.append(f"Quote fetch failed: {exc}")
+        primary_error = exc
+
+    missing_symbols = [symbol for symbol in symbols if symbol not in quotes_by_symbol]
+    if missing_symbols:
+        for symbol in missing_symbols:
+            try:
+                quotes_by_symbol[symbol] = _fetch_quote_from_chart(
+                    symbol,
+                    timeout_seconds=timeout_seconds,
+                    retries=retries,
+                    ssl_context=ssl_context,
+                )
+            except Exception as exc:
+                errors.append(f"Quote fallback failed for {symbol}: {exc}")
+
+    if primary_error is not None and not quotes_by_symbol:
+        errors.append(f"Quote fetch failed: {primary_error}")
+
+    quotes = [quotes_by_symbol[symbol] for symbol in symbols if symbol in quotes_by_symbol]
     return quotes, errors
 
 
-def fetch_news(query: str, count: int, timeout_seconds: int, retries: int) -> tuple[list[JsonDict], list[str]]:
+def fetch_news(
+    query: str,
+    count: int,
+    timeout_seconds: int,
+    retries: int,
+    ssl_context: ssl.SSLContext,
+) -> tuple[list[JsonDict], list[str]]:
     news_items: list[JsonDict] = []
     errors: list[str] = []
     if not query:
@@ -119,7 +195,7 @@ def fetch_news(query: str, count: int, timeout_seconds: int, retries: int) -> tu
     }
     url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(params)
     try:
-        feed = ET.fromstring(_http_get(url, timeout_seconds=timeout_seconds, retries=retries))
+        feed = ET.fromstring(_http_get(url, timeout_seconds=timeout_seconds, retries=retries, ssl_context=ssl_context))
         channel = feed.find("channel")
         if channel is None:
             raise ValueError("RSS channel not found")
@@ -219,6 +295,11 @@ def parse_args() -> argparse.Namespace:
         "--output",
         help="Optional path to store the JSON payload. If omitted, prints to stdout.",
     )
+    _ = parser.add_argument(
+        "--ca-bundle",
+        default="",
+        help="Optional CA bundle path for TLS verification. Defaults to SSL_CERT_FILE, then certifi if available.",
+    )
     return parser.parse_args()
 
 
@@ -230,12 +311,14 @@ def main() -> int:
     timeout_seconds = int(args.timeout)
     retries = int(args.retries)
     output_path = str(args.output) if args.output else ""
+    ca_bundle = str(args.ca_bundle).strip() or None
 
     symbols = sorted({sym.strip() for sym in symbols_raw.split(",") if sym.strip()})
+    ssl_context = _build_ssl_context(ca_bundle)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-        quotes_future = executor.submit(fetch_quotes, symbols, timeout_seconds, retries)
-        news_future = executor.submit(fetch_news, news_query, news_count, timeout_seconds, retries)
+        quotes_future = executor.submit(fetch_quotes, symbols, timeout_seconds, retries, ssl_context)
+        news_future = executor.submit(fetch_news, news_query, news_count, timeout_seconds, retries, ssl_context)
         quotes, quote_errors = quotes_future.result()
         news, news_errors = news_future.result()
 
